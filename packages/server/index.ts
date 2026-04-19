@@ -4,21 +4,22 @@
  * Provides a consistent server implementation for both Claude Code and OpenCode plugins.
  *
  * Environment variables:
- *   PLANNOTATOR_REMOTE - Set to "1" or "true" for remote/devcontainer mode
+ *   PLANNOTATOR_REMOTE - Set to "1"/"true" for remote, "0"/"false" for local
  *   PLANNOTATOR_PORT   - Fixed port to use (default: random locally, 19432 for remote)
  *   PLANNOTATOR_ORIGIN - Origin identifier ("claude-code" or "opencode")
  */
 
-import { mkdirSync } from "fs";
-import { isRemoteSession, getServerPort } from "./remote";
-import { openBrowser } from "./browser";
-import { validateImagePath, validateUploadExtension, UPLOAD_DIR } from "./image";
+import type { Origin } from "@plannotator/shared/agents";
+import { resolve } from "path";
+import { isRemoteSession, getServerHostname, getServerPort } from "./remote";
+import { openEditorDiff } from "./ide";
 import {
-  detectObsidianVaults,
   saveToObsidian,
   saveToBear,
+  saveToOctarine,
   type ObsidianConfig,
   type BearConfig,
+  type OctarineConfig,
   type IntegrationResult,
 } from "./integrations";
 import {
@@ -28,18 +29,30 @@ import {
   saveFinalSnapshot,
   saveToHistory,
   getPlanVersion,
+  getPlanVersionPath,
   getVersionCount,
   listVersions,
-  listProjectPlans,
+  listArchivedPlans,
+  readArchivedPlan,
+  type ArchivedPlan,
 } from "./storage";
 import { getRepoInfo } from "./repo";
 import { detectProjectName } from "./project";
+import { saveConfig, detectGitUser, getServerConfig } from "./config";
+import { handleImage, handleUpload, handleAgents, handleServerReady, handleDraftSave, handleDraftLoad, handleDraftDelete, handleFavicon, type OpencodeClient } from "./shared-handlers";
+import { contentHash, deleteDraft } from "./draft";
+import { handleDoc, handleObsidianVaults, handleObsidianFiles, handleObsidianDoc, handleFileBrowserFiles } from "./reference-handlers";
+import { createEditorAnnotationHandler } from "./editor-annotations";
+import { createExternalAnnotationHandler } from "./external-annotations";
+import { isWSL } from "./browser";
 
 // Re-export utilities
 export { isRemoteSession, getServerPort } from "./remote";
 export { openBrowser } from "./browser";
 export * from "./integrations";
 export * from "./storage";
+export { handleServerReady } from "./shared-handlers";
+export { type VaultNode, buildFileTree } from "@plannotator/shared/reference-common";
 
 // --- Types ---
 
@@ -47,7 +60,7 @@ export interface ServerOptions {
   /** The plan markdown content */
   plan: string;
   /** Origin identifier (e.g., "claude-code", "opencode") */
-  origin: string;
+  origin: Origin;
   /** HTML content to serve for the UI */
   htmlContent: string;
   /** Current permission mode to preserve (Claude Code only) */
@@ -56,14 +69,16 @@ export interface ServerOptions {
   sharingEnabled?: boolean;
   /** Custom base URL for share links (default: https://share.plannotator.ai) */
   shareBaseUrl?: string;
+  /** Base URL of the paste service API for short URL sharing */
+  pasteApiUrl?: string;
   /** Called when server starts with the URL, remote status, and port */
   onReady?: (url: string, isRemote: boolean, port: number) => void;
   /** OpenCode client for querying available agents (OpenCode only) */
-  opencodeClient?: {
-    app: {
-      agents: (options?: object) => Promise<{ data?: Array<{ name: string; description?: string; mode: string; hidden?: boolean }> }>;
-    };
-  };
+  opencodeClient?: OpencodeClient;
+  /** When set to "archive", server runs in read-only archive browser mode */
+  mode?: "archive";
+  /** Custom plan save path — used by archive mode to find saved plans */
+  customPlanPath?: string | null;
 }
 
 export interface ServerResult {
@@ -81,6 +96,8 @@ export interface ServerResult {
     agentSwitch?: string;
     permissionMode?: string;
   }>;
+  /** Wait for user to close (archive mode only) */
+  waitForDone?: () => Promise<void>;
   /** Stop the server */
   stop: () => void;
 }
@@ -102,32 +119,43 @@ const RETRY_DELAY_MS = 500;
 export async function startPlannotatorServer(
   options: ServerOptions
 ): Promise<ServerResult> {
-  const { plan, origin, htmlContent, permissionMode, sharingEnabled = true, shareBaseUrl, onReady } = options;
+  const { plan, origin, htmlContent, permissionMode, sharingEnabled = true, shareBaseUrl, pasteApiUrl, onReady, mode, customPlanPath } = options;
 
   const isRemote = isRemoteSession();
   const configuredPort = getServerPort();
+  const wslFlag = await isWSL();
+  const gitUser = detectGitUser();
 
-  // Generate slug for potential saving (actual save happens on decision)
-  const slug = generateSlug(plan);
+  // --- Archive mode setup ---
+  let archivePlans: ArchivedPlan[] = [];
+  let initialArchivePlan = "";
+  let resolveDone: (() => void) | undefined;
+  let donePromise: Promise<void> | undefined;
 
-  // Detect repo info (cached for this session)
-  const repoInfo = await getRepoInfo();
+  if (mode === "archive") {
+    archivePlans = listArchivedPlans(customPlanPath ?? undefined);
+    initialArchivePlan = archivePlans.length > 0
+      ? readArchivedPlan(archivePlans[0].filename, customPlanPath ?? undefined) ?? ""
+      : "";
+    donePromise = new Promise<void>((resolve) => { resolveDone = resolve; });
+  }
 
-  // Version history: save plan and detect previous version
-  const project = (await detectProjectName()) ?? "_unknown";
-  const historyResult = saveToHistory(project, slug, plan);
-  const previousPlan =
-    historyResult.version > 1
-      ? getPlanVersion(project, slug, historyResult.version - 1)
-      : null;
-  const versionInfo = {
-    version: historyResult.version,
-    totalVersions: getVersionCount(project, slug),
-    project,
-  };
+  // --- Plan review mode setup (skip in archive mode) ---
+  const draftKey = mode !== "archive" ? contentHash(plan) : "";
+  const editorAnnotations = mode !== "archive" ? createEditorAnnotationHandler() : null;
+  const externalAnnotations = mode !== "archive" ? createExternalAnnotationHandler("plan") : null;
+  const slug = mode !== "archive" ? generateSlug(plan) : "";
 
+  // Lazy cache for in-session archive browsing (plan review sidebar tab)
+  let cachedArchivePlans: ReturnType<typeof listArchivedPlans> | null = null;
 
-  // Decision promise
+  // Plan-specific: repo info, version history, decision promise
+  let repoInfo: Awaited<ReturnType<typeof getRepoInfo>> | null = null;
+  let project = "";
+  let currentPlanPath = "";
+  let previousPlan: string | null = null;
+  let versionInfo = { version: 0, totalVersions: 0, project: "" };
+
   let resolveDecision: (result: {
     approved: boolean;
     feedback?: string;
@@ -135,15 +163,36 @@ export async function startPlannotatorServer(
     agentSwitch?: string;
     permissionMode?: string;
   }) => void;
-  const decisionPromise = new Promise<{
+  let decisionPromise: Promise<{
     approved: boolean;
     feedback?: string;
     savedPath?: string;
     agentSwitch?: string;
     permissionMode?: string;
-  }>((resolve) => {
-    resolveDecision = resolve;
-  });
+  }>;
+
+  if (mode !== "archive") {
+    repoInfo = await getRepoInfo();
+    project = (await detectProjectName()) ?? "_unknown";
+    const historyResult = saveToHistory(project, slug, plan);
+    currentPlanPath = historyResult.path;
+    previousPlan =
+      historyResult.version > 1
+        ? getPlanVersion(project, slug, historyResult.version - 1)
+        : null;
+    versionInfo = {
+      version: historyResult.version,
+      totalVersions: getVersionCount(project, slug),
+      project,
+    };
+
+    decisionPromise = new Promise((resolve) => {
+      resolveDecision = resolve;
+    });
+  } else {
+    // Never-resolving promise — archive mode uses waitForDone instead
+    decisionPromise = new Promise(() => {});
+  }
 
   // Start server with retry logic
   let server: ReturnType<typeof Bun.serve> | null = null;
@@ -151,9 +200,10 @@ export async function startPlannotatorServer(
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
       server = Bun.serve({
+        hostname: getServerHostname(),
         port: configuredPort,
 
-        async fetch(req) {
+        async fetch(req, server) {
           const url = new URL(req.url);
 
           // API: Get a specific plan version from history
@@ -182,114 +232,176 @@ export async function startPlannotatorServer(
             });
           }
 
-          // API: List all plans in the current project
-          if (url.pathname === "/api/plan/history") {
-            return Response.json({
-              project,
-              plans: listProjectPlans(project),
-            });
+          // API: List archived plans (from ~/.plannotator/plans/)
+          // Cached for session lifetime — new plans won't appear during a single review
+          if (url.pathname === "/api/archive/plans" && req.method === "GET") {
+            const customPath = url.searchParams.get("customPath") || undefined;
+            if (!cachedArchivePlans) cachedArchivePlans = listArchivedPlans(customPath);
+            return Response.json({ plans: cachedArchivePlans });
+          }
+
+          // API: Get a specific archived plan
+          if (url.pathname === "/api/archive/plan" && req.method === "GET") {
+            const filename = url.searchParams.get("filename");
+            if (!filename) {
+              return Response.json({ error: "Missing filename parameter" }, { status: 400 });
+            }
+            const customPath = url.searchParams.get("customPath") || undefined;
+            const content = readArchivedPlan(filename, customPath);
+            if (content === null) {
+              return Response.json({ error: "Plan not found" }, { status: 404 });
+            }
+            return Response.json({ markdown: content, filepath: filename });
+          }
+
+          // API: Close archive browser (archive mode only)
+          if (url.pathname === "/api/done" && req.method === "POST") {
+            resolveDone?.();
+            return Response.json({ ok: true });
           }
 
           // API: Get plan content
           if (url.pathname === "/api/plan") {
-            return Response.json({ plan, origin, permissionMode, sharingEnabled, shareBaseUrl, repoInfo, previousPlan, versionInfo });
+            if (mode === "archive") {
+              return Response.json({
+                plan: initialArchivePlan,
+                origin,
+                mode: "archive",
+                archivePlans,
+                sharingEnabled,
+                shareBaseUrl,
+                isWSL: wslFlag,
+                serverConfig: getServerConfig(gitUser),
+              });
+            }
+            return Response.json({ plan, origin, permissionMode, sharingEnabled, shareBaseUrl, pasteApiUrl, repoInfo, previousPlan, versionInfo, projectRoot: process.cwd(), isWSL: wslFlag, serverConfig: getServerConfig(gitUser) });
+          }
+
+          // API: Serve a linked markdown document
+          if (url.pathname === "/api/doc" && req.method === "GET") {
+            return handleDoc(req);
+          }
+
+          // API: Update user config (write-back to ~/.plannotator/config.json)
+          if (url.pathname === "/api/config" && req.method === "POST") {
+            try {
+              const body = (await req.json()) as { displayName?: string; diffOptions?: Record<string, unknown>; conventionalComments?: boolean; conventionalLabels?: unknown[] | null };
+              const toSave: Record<string, unknown> = {};
+              if (body.displayName !== undefined) toSave.displayName = body.displayName;
+              if (body.diffOptions !== undefined) toSave.diffOptions = body.diffOptions;
+              if (body.conventionalComments !== undefined) toSave.conventionalComments = body.conventionalComments;
+              if (body.conventionalLabels !== undefined) toSave.conventionalLabels = body.conventionalLabels;
+              if (Object.keys(toSave).length > 0) saveConfig(toSave as Parameters<typeof saveConfig>[0]);
+              return Response.json({ ok: true });
+            } catch {
+              return Response.json({ error: "Invalid request" }, { status: 400 });
+            }
           }
 
           // API: Serve images (local paths or temp uploads)
           if (url.pathname === "/api/image") {
-            const imagePath = url.searchParams.get("path");
-            if (!imagePath) {
-              return new Response("Missing path parameter", { status: 400 });
-            }
-            const validation = validateImagePath(imagePath);
-            if (!validation.valid) {
-              return new Response(validation.error!, { status: 403 });
-            }
-            try {
-              const file = Bun.file(validation.resolved);
-              if (!(await file.exists())) {
-                return new Response("File not found", { status: 404 });
-              }
-              return new Response(file);
-            } catch {
-              return new Response("Failed to read file", { status: 500 });
-            }
+            return handleImage(req);
           }
 
           // API: Upload image -> save to temp -> return path
           if (url.pathname === "/api/upload" && req.method === "POST") {
+            return handleUpload(req);
+          }
+
+          // API: Open plan diff in VS Code
+          if (url.pathname === "/api/plan/vscode-diff" && req.method === "POST") {
             try {
-              const formData = await req.formData();
-              const file = formData.get("file") as File;
-              if (!file) {
-                return new Response("No file provided", { status: 400 });
+              const body = (await req.json()) as { baseVersion: number };
+
+              if (!body.baseVersion) {
+                return Response.json({ error: "Missing baseVersion" }, { status: 400 });
               }
 
-              const extResult = validateUploadExtension(file.name);
-              if (!extResult.valid) {
-                return Response.json({ error: extResult.error }, { status: 400 });
+              const basePath = getPlanVersionPath(project, slug, body.baseVersion);
+              if (!basePath) {
+                return Response.json({ error: `Version ${body.baseVersion} not found` }, { status: 404 });
               }
-              mkdirSync(UPLOAD_DIR, { recursive: true });
-              const tempPath = `${UPLOAD_DIR}/${crypto.randomUUID()}.${extResult.ext}`;
 
-              await Bun.write(tempPath, file);
-              return Response.json({ path: tempPath, originalName: file.name });
+              const result = await openEditorDiff(basePath, currentPlanPath);
+              if ("error" in result) {
+                return Response.json({ error: result.error }, { status: 500 });
+              }
+              return Response.json({ ok: true });
             } catch (err) {
-              const message =
-                err instanceof Error ? err.message : "Upload failed";
+              const message = err instanceof Error ? err.message : "Failed to open VS Code diff";
               return Response.json({ error: message }, { status: 500 });
             }
           }
 
           // API: Detect Obsidian vaults
           if (url.pathname === "/api/obsidian/vaults") {
-            const vaults = detectObsidianVaults();
-            return Response.json({ vaults });
+            return handleObsidianVaults();
+          }
+
+          // API: List Obsidian vault files as a tree
+          if (url.pathname === "/api/reference/obsidian/files" && req.method === "GET") {
+            return handleObsidianFiles(req);
+          }
+
+          // API: Read an Obsidian vault document
+          if (url.pathname === "/api/reference/obsidian/doc" && req.method === "GET") {
+            return handleObsidianDoc(req);
+          }
+
+          // API: List markdown files in a directory as a tree
+          if (url.pathname === "/api/reference/files" && req.method === "GET") {
+            return handleFileBrowserFiles(req);
           }
 
           // API: Get available agents (OpenCode only)
           if (url.pathname === "/api/agents") {
-            if (!options.opencodeClient) {
-              return Response.json({ agents: [] });
-            }
-
-            try {
-              const result = await options.opencodeClient.app.agents({});
-              const agents = (result.data ?? [])
-                .filter((a) => a.mode === "primary" && !a.hidden)
-                .map((a) => ({ id: a.name, name: a.name, description: a.description }));
-
-              return Response.json({ agents });
-            } catch {
-              return Response.json({ agents: [], error: "Failed to fetch agents" });
-            }
+            return handleAgents(options.opencodeClient);
           }
+
+          // API: Annotation draft persistence
+          if (url.pathname === "/api/draft") {
+            if (req.method === "POST") return handleDraftSave(req, draftKey);
+            if (req.method === "DELETE") return handleDraftDelete(draftKey);
+            return handleDraftLoad(draftKey);
+          }
+
+          // API: Editor annotations (VS Code extension)
+          const editorResponse = await editorAnnotations?.handle(req, url);
+          if (editorResponse) return editorResponse;
+
+          // API: External annotations (SSE-based, for any external tool)
+          const externalResponse = await externalAnnotations?.handle(req, url, {
+            disableIdleTimeout: () => server.timeout(req, 0),
+          });
+          if (externalResponse) return externalResponse;
 
           // API: Save to notes (decoupled from approve/deny)
           if (url.pathname === "/api/save-notes" && req.method === "POST") {
-            const results: { obsidian?: IntegrationResult; bear?: IntegrationResult } = {};
+            const results: { obsidian?: IntegrationResult; bear?: IntegrationResult; octarine?: IntegrationResult } = {};
 
             try {
               const body = (await req.json()) as {
                 obsidian?: ObsidianConfig;
                 bear?: BearConfig;
+                octarine?: OctarineConfig;
               };
 
+              // Run integrations in parallel — they're independent
+              const promises: Promise<void>[] = [];
               if (body.obsidian?.vaultPath && body.obsidian?.plan) {
-                results.obsidian = await saveToObsidian(body.obsidian);
-                if (results.obsidian.success) {
-                  console.error(`[Obsidian] Saved plan to: ${results.obsidian.path}`);
-                } else {
-                  console.error(`[Obsidian] Save failed: ${results.obsidian.error}`);
-                }
+                promises.push(saveToObsidian(body.obsidian).then(r => { results.obsidian = r; }));
               }
-
               if (body.bear?.plan) {
-                results.bear = await saveToBear(body.bear);
-                if (results.bear.success) {
-                  console.error(`[Bear] Saved plan to Bear`);
-                } else {
-                  console.error(`[Bear] Save failed: ${results.bear.error}`);
+                promises.push(saveToBear(body.bear).then(r => { results.bear = r; }));
+              }
+              if (body.octarine?.plan && body.octarine?.workspace) {
+                promises.push(saveToOctarine(body.octarine).then(r => { results.octarine = r; }));
+              }
+              await Promise.allSettled(promises);
+
+              for (const [name, result] of Object.entries(results)) {
+                if (!result?.success && result) {
+                  console.error(`[${name}] Save failed: ${result.error}`);
                 }
               }
             } catch (err) {
@@ -312,6 +424,7 @@ export async function startPlannotatorServer(
               const body = (await req.json().catch(() => ({}))) as {
                 obsidian?: ObsidianConfig;
                 bear?: BearConfig;
+                octarine?: OctarineConfig;
                 feedback?: string;
                 agentSwitch?: string;
                 planSave?: { enabled: boolean; customPath?: string };
@@ -339,23 +452,23 @@ export async function startPlannotatorServer(
                 planSaveCustomPath = body.planSave.customPath;
               }
 
-              // Obsidian integration
+              // Run integrations in parallel — they're independent
+              const integrationResults: Record<string, IntegrationResult> = {};
+              const integrationPromises: Promise<void>[] = [];
               if (body.obsidian?.vaultPath && body.obsidian?.plan) {
-                const result = await saveToObsidian(body.obsidian);
-                if (result.success) {
-                  console.error(`[Obsidian] Saved plan to: ${result.path}`);
-                } else {
-                  console.error(`[Obsidian] Save failed: ${result.error}`);
-                }
+                integrationPromises.push(saveToObsidian(body.obsidian).then(r => { integrationResults.obsidian = r; }));
               }
-
-              // Bear integration
               if (body.bear?.plan) {
-                const result = await saveToBear(body.bear);
-                if (result.success) {
-                  console.error(`[Bear] Saved plan to Bear`);
-                } else {
-                  console.error(`[Bear] Save failed: ${result.error}`);
+                integrationPromises.push(saveToBear(body.bear).then(r => { integrationResults.bear = r; }));
+              }
+              if (body.octarine?.plan && body.octarine?.workspace) {
+                integrationPromises.push(saveToOctarine(body.octarine).then(r => { integrationResults.octarine = r; }));
+              }
+              await Promise.allSettled(integrationPromises);
+
+              for (const [name, result] of Object.entries(integrationResults)) {
+                if (!result?.success && result) {
+                  console.error(`[${name}] Save failed: ${result.error}`);
                 }
               }
             } catch (err) {
@@ -372,6 +485,9 @@ export async function startPlannotatorServer(
               }
               savedPath = saveFinalSnapshot(slug, "approved", plan, annotations, planSaveCustomPath);
             }
+
+            // Clean up draft on successful submit
+            deleteDraft(draftKey);
 
             // Use permission mode from client request if provided, otherwise fall back to hook input
             const effectivePermissionMode = requestedPermissionMode || permissionMode;
@@ -407,14 +523,26 @@ export async function startPlannotatorServer(
               savedPath = saveFinalSnapshot(slug, "denied", plan, feedback, planSaveCustomPath);
             }
 
+            deleteDraft(draftKey);
             resolveDecision({ approved: false, feedback, savedPath });
             return Response.json({ ok: true, savedPath });
           }
+
+          // Favicon
+          if (url.pathname === "/favicon.svg") return handleFavicon();
 
           // Serve embedded HTML for all other routes (SPA)
           return new Response(htmlContent, {
             headers: { "Content-Type": "text/html" },
           });
+        },
+
+        error(err) {
+          console.error("[plannotator] Server error:", err);
+          return new Response(
+            `Internal Server Error: ${err instanceof Error ? err.message : String(err)}`,
+            { status: 500, headers: { "Content-Type": "text/plain" } },
+          );
         },
       });
 
@@ -441,31 +569,20 @@ export async function startPlannotatorServer(
     throw new Error("Failed to start server");
   }
 
-  const serverUrl = `http://localhost:${server.port}`;
+  const port = server.port!;
+  const serverUrl = `http://localhost:${port}`;
 
   // Notify caller that server is ready
   if (onReady) {
-    onReady(serverUrl, isRemote, server.port);
+    onReady(serverUrl, isRemote, port);
   }
 
   return {
-    port: server.port,
+    port,
     url: serverUrl,
     isRemote,
     waitForDecision: () => decisionPromise,
+    ...(donePromise && { waitForDone: () => donePromise }),
     stop: () => server.stop(),
   };
-}
-
-/**
- * Default behavior: open browser for local sessions
- */
-export async function handleServerReady(
-  url: string,
-  isRemote: boolean,
-  _port: number
-): Promise<void> {
-  if (!isRemote) {
-    await openBrowser(url);
-  }
 }

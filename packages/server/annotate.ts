@@ -7,19 +7,25 @@
  * render it without modifications.
  *
  * Environment variables:
- *   PLANNOTATOR_REMOTE - Set to "1" or "true" for remote/devcontainer mode
+ *   PLANNOTATOR_REMOTE - Set to "1"/"true" for remote, "0"/"false" for local
  *   PLANNOTATOR_PORT   - Fixed port to use (default: random locally, 19432 for remote)
  */
 
-import { mkdirSync } from "fs";
-import { isRemoteSession, getServerPort } from "./remote";
-import { openBrowser } from "./browser";
+import { isRemoteSession, getServerHostname, getServerPort } from "./remote";
 import { getRepoInfo } from "./repo";
-import { validateImagePath, validateUploadExtension, UPLOAD_DIR } from "./image";
+import type { Origin } from "@plannotator/shared/agents";
+import { handleImage, handleUpload, handleServerReady, handleDraftSave, handleDraftLoad, handleDraftDelete, handleFavicon } from "./shared-handlers";
+import { handleDoc, handleFileBrowserFiles, handleObsidianVaults, handleObsidianFiles, handleObsidianDoc } from "./reference-handlers";
+import { contentHash, deleteDraft } from "./draft";
+import { createExternalAnnotationHandler } from "./external-annotations";
+import { saveConfig, detectGitUser, getServerConfig } from "./config";
+import { dirname } from "path";
+import { isWSL } from "./browser";
 
 // Re-export utilities
 export { isRemoteSession, getServerPort } from "./remote";
 export { openBrowser } from "./browser";
+export { handleServerReady as handleAnnotateServerReady } from "./shared-handlers";
 
 // --- Types ---
 
@@ -31,11 +37,19 @@ export interface AnnotateServerOptions {
   /** HTML content to serve for the UI */
   htmlContent: string;
   /** Origin identifier for UI customization */
-  origin?: "opencode" | "claude-code";
+  origin?: Origin;
+  /** UI mode: "annotate" for files, "annotate-last" for last agent message, "annotate-folder" for folders */
+  mode?: "annotate" | "annotate-last" | "annotate-folder";
+  /** Folder path when annotating a directory (used as projectRoot for file browser) */
+  folderPath?: string;
   /** Whether URL sharing is enabled (default: true) */
   sharingEnabled?: boolean;
   /** Custom base URL for share links */
   shareBaseUrl?: string;
+  /** Base URL of the paste service API for short URL sharing */
+  pasteApiUrl?: string;
+  /** Source attribution: original URL or filename (e.g. "https://..." or "index.html") */
+  sourceInfo?: string;
   /** Called when server starts with the URL, remote status, and port */
   onReady?: (url: string, isRemote: boolean, port: number) => void;
 }
@@ -51,6 +65,7 @@ export interface AnnotateServerResult {
   waitForDecision: () => Promise<{
     feedback: string;
     annotations: unknown[];
+    exit?: boolean;
   }>;
   /** Stop the server */
   stop: () => void;
@@ -77,13 +92,21 @@ export async function startAnnotateServer(
     filePath,
     htmlContent,
     origin,
+    mode = "annotate",
+    folderPath,
+    sourceInfo,
     sharingEnabled = true,
     shareBaseUrl,
+    pasteApiUrl,
     onReady,
   } = options;
 
   const isRemote = isRemoteSession();
   const configuredPort = getServerPort();
+  const wslFlag = await isWSL();
+  const gitUser = detectGitUser();
+  const draftKey = contentHash(markdown);
+  const externalAnnotations = createExternalAnnotationHandler("plan");
 
   // Detect repo info (cached for this session)
   const repoInfo = await getRepoInfo();
@@ -92,10 +115,12 @@ export async function startAnnotateServer(
   let resolveDecision: (result: {
     feedback: string;
     annotations: unknown[];
+    exit?: boolean;
   }) => void;
   const decisionPromise = new Promise<{
     feedback: string;
     annotations: unknown[];
+    exit?: boolean;
   }>((resolve) => {
     resolveDecision = resolve;
   });
@@ -106,9 +131,10 @@ export async function startAnnotateServer(
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
       server = Bun.serve({
+        hostname: getServerHostname(),
         port: configuredPort,
 
-        async fetch(req) {
+        async fetch(req, server) {
           const url = new URL(req.url);
 
           // API: Get plan content (reuse /api/plan so the plan editor UI works)
@@ -116,58 +142,95 @@ export async function startAnnotateServer(
             return Response.json({
               plan: markdown,
               origin,
-              mode: "annotate",
+              mode,
               filePath,
+              sourceInfo,
               sharingEnabled,
               shareBaseUrl,
+              pasteApiUrl,
               repoInfo,
+              projectRoot: folderPath || process.cwd(),
+              isWSL: wslFlag,
+              serverConfig: getServerConfig(gitUser),
             });
+          }
+
+          // API: Update user config (write-back to ~/.plannotator/config.json)
+          if (url.pathname === "/api/config" && req.method === "POST") {
+            try {
+              const body = (await req.json()) as { displayName?: string; diffOptions?: Record<string, unknown>; conventionalComments?: boolean; conventionalLabels?: unknown[] | null };
+              const toSave: Record<string, unknown> = {};
+              if (body.displayName !== undefined) toSave.displayName = body.displayName;
+              if (body.diffOptions !== undefined) toSave.diffOptions = body.diffOptions;
+              if (body.conventionalComments !== undefined) toSave.conventionalComments = body.conventionalComments;
+              if (body.conventionalLabels !== undefined) toSave.conventionalLabels = body.conventionalLabels;
+              if (Object.keys(toSave).length > 0) saveConfig(toSave as Parameters<typeof saveConfig>[0]);
+              return Response.json({ ok: true });
+            } catch {
+              return Response.json({ error: "Invalid request" }, { status: 400 });
+            }
           }
 
           // API: Serve images (local paths or temp uploads)
           if (url.pathname === "/api/image") {
-            const imagePath = url.searchParams.get("path");
-            if (!imagePath) {
-              return new Response("Missing path parameter", { status: 400 });
+            return handleImage(req);
+          }
+
+          // API: Serve a linked markdown document
+          // Inject source file's directory as base for relative path resolution.
+          // Skip base injection for URL annotations — there's no local directory to resolve against.
+          if (url.pathname === "/api/doc" && req.method === "GET") {
+            if (!url.searchParams.has("base") && !/^https?:\/\//i.test(filePath)) {
+              const docUrl = new URL(req.url);
+              docUrl.searchParams.set("base", dirname(filePath));
+              return handleDoc(new Request(docUrl.toString()));
             }
-            const validation = validateImagePath(imagePath);
-            if (!validation.valid) {
-              return new Response(validation.error!, { status: 403 });
-            }
-            try {
-              const file = Bun.file(validation.resolved);
-              if (!(await file.exists())) {
-                return new Response("File not found", { status: 404 });
-              }
-              return new Response(file);
-            } catch {
-              return new Response("Failed to read file", { status: 500 });
-            }
+            return handleDoc(req);
+          }
+
+          // API: Detect Obsidian vaults
+          if (url.pathname === "/api/obsidian/vaults") {
+            return handleObsidianVaults();
+          }
+
+          // API: List Obsidian vault files as a tree
+          if (url.pathname === "/api/reference/obsidian/files" && req.method === "GET") {
+            return handleObsidianFiles(req);
+          }
+
+          // API: Read an Obsidian vault document
+          if (url.pathname === "/api/reference/obsidian/doc" && req.method === "GET") {
+            return handleObsidianDoc(req);
+          }
+
+          // API: List markdown files in a directory as a tree
+          if (url.pathname === "/api/reference/files" && req.method === "GET") {
+            return handleFileBrowserFiles(req);
           }
 
           // API: Upload image -> save to temp -> return path
           if (url.pathname === "/api/upload" && req.method === "POST") {
-            try {
-              const formData = await req.formData();
-              const file = formData.get("file") as File;
-              if (!file) {
-                return new Response("No file provided", { status: 400 });
-              }
+            return handleUpload(req);
+          }
 
-              const extResult = validateUploadExtension(file.name);
-              if (!extResult.valid) {
-                return Response.json({ error: extResult.error }, { status: 400 });
-              }
-              mkdirSync(UPLOAD_DIR, { recursive: true });
-              const tempPath = `${UPLOAD_DIR}/${crypto.randomUUID()}.${extResult.ext}`;
+          // API: Annotation draft persistence
+          if (url.pathname === "/api/draft") {
+            if (req.method === "POST") return handleDraftSave(req, draftKey);
+            if (req.method === "DELETE") return handleDraftDelete(draftKey);
+            return handleDraftLoad(draftKey);
+          }
 
-              await Bun.write(tempPath, file);
-              return Response.json({ path: tempPath, originalName: file.name });
-            } catch (err) {
-              const message =
-                err instanceof Error ? err.message : "Upload failed";
-              return Response.json({ error: message }, { status: 500 });
-            }
+          // API: External annotations (SSE-based, for any external tool)
+          const externalResponse = await externalAnnotations.handle(req, url, {
+            disableIdleTimeout: () => server.timeout(req, 0),
+          });
+          if (externalResponse) return externalResponse;
+
+          // API: Exit annotation session without feedback
+          if (url.pathname === "/api/exit" && req.method === "POST") {
+            deleteDraft(draftKey);
+            resolveDecision({ feedback: "", annotations: [], exit: true });
+            return Response.json({ ok: true });
           }
 
           // API: Submit annotation feedback
@@ -178,6 +241,7 @@ export async function startAnnotateServer(
                 annotations: unknown[];
               };
 
+              deleteDraft(draftKey);
               resolveDecision({
                 feedback: body.feedback || "",
                 annotations: body.annotations || [],
@@ -193,10 +257,21 @@ export async function startAnnotateServer(
             }
           }
 
+          // Favicon
+          if (url.pathname === "/favicon.svg") return handleFavicon();
+
           // Serve embedded HTML for all other routes (SPA)
           return new Response(htmlContent, {
             headers: { "Content-Type": "text/html" },
           });
+        },
+
+        error(err) {
+          console.error("[plannotator] Server error:", err);
+          return new Response(
+            `Internal Server Error: ${err instanceof Error ? err.message : String(err)}`,
+            { status: 500, headers: { "Content-Type": "text/plain" } },
+          );
         },
       });
 
@@ -227,31 +302,19 @@ export async function startAnnotateServer(
     throw new Error("Failed to start server");
   }
 
-  const serverUrl = `http://localhost:${server.port}`;
+  const port = server.port!;
+  const serverUrl = `http://localhost:${port}`;
 
   // Notify caller that server is ready
   if (onReady) {
-    onReady(serverUrl, isRemote, server.port);
+    onReady(serverUrl, isRemote, port);
   }
 
   return {
-    port: server.port,
+    port,
     url: serverUrl,
     isRemote,
     waitForDecision: () => decisionPromise,
     stop: () => server.stop(),
   };
-}
-
-/**
- * Default behavior: open browser for local sessions
- */
-export async function handleAnnotateServerReady(
-  url: string,
-  isRemote: boolean,
-  _port: number
-): Promise<void> {
-  if (!isRemote) {
-    await openBrowser(url);
-  }
 }

@@ -4,8 +4,9 @@
 
 # Plannotator
 
-Interactive Plan Review for AI Coding Agents. Mark up and refine your plans using a visual UI, share for team collaboration, and seamlessly integrate with **Claude Code**, **OpenCode**, and **Pi**.
+Interactive Plan & Code Review for AI Coding Agents. Mark up and refine your plans or code diffs using a visual UI, share for team collaboration, and seamlessly integrate with **Claude Code**, **Copilot CLI**, **Gemini CLI**, **OpenCode**, **Pi**, and **Codex**.
 
+**Plan Mode Demos:**
 <table>
 <tr>
 <td align="center" width="50%">
@@ -25,34 +26,38 @@ Interactive Plan Review for AI Coding Agents. Mark up and refine your plans usin
 </tr>
 </table>
 
+**New:** [Code Review](https://x.com/backnotprop/status/2031145299738263567?s=20)
+
 
 ### Features
 
 <table>
 <tr><td><strong>Visual Plan Review</strong></td><td>Built-in hook</td><td>Approve or deny agent plans with inline annotations</td></tr>
 <tr><td><strong>Plan Diff</strong></td><td>Automatic</td><td>See what changed when the agent revises a plan</td></tr>
-<tr><td><strong>Code Review</strong></td><td><code>/plannotator-review</code></td><td>Review git diffs with line-level annotations</td></tr>
+<tr><td><strong>Code Review</strong></td><td><code>/plannotator-review</code></td><td>View git diffs or remote PRs. Package annotations and ask AI about the code as you review.</td></tr>
 <tr><td><strong>Annotate Any File</strong></td><td><code>/plannotator-annotate</code></td><td>Annotate any markdown file and send feedback to your agent</td></tr>
+<tr><td><strong>Annotate Last Message</strong></td><td><code>/plannotator-last</code></td><td>Annotate the agent's last response and send structured feedback</td></tr>
 </table>
 
 #### Sharing Plans
 
 Plannotator lets you privately share plans, annotations, and feedback with colleagues. For example, a colleague can annotate a shared plan, and you can import their feedback to send directly back to the coding agent.
 
-Plans are shared via compressed URL through a static site: **share.plannotator.ai**
+**Small plans** are encoded entirely in the URL hash. No server involved, nothing stored anywhere.
 
-- No backend or database; nothing is stored
-- The site's deployment is open source
-- You can self-host your own share site and point Plannotator to it via an environment variable ([see docs](https://plannotator.ai/docs/guides/sharing-and-collaboration/))
+**Large plans** use a short link service with **end-to-end encryption**. Your plan is encrypted with AES-256-GCM in your browser before upload. The server stores only ciphertext it cannot read. The decryption key lives only in the URL you share. Pastes auto-delete after 7 days.
 
-> [!NOTE]
-> [share.plannotator.ai](https://share.plannotator.ai) uses a default fallback (demo) plan that is hard-coded into the site. This isn't a leaked plan—the site has no storage layer.
+- Zero-knowledge storage, similar to [PrivateBin](https://privatebin.info/)
+- Fully open source and **self-hostable** ([see docs](https://plannotator.ai/docs/guides/sharing-and-collaboration/))
 
 ## Install
 
 - [Claude Code](#install-for-claude-code)
+- [Copilot CLI](#install-for-copilot-cli)
+- [Gemini CLI](#install-for-gemini-cli)
 - [OpenCode](#install-for-opencode)
 - [Pi](#install-for-pi)
+- [Codex](#install-for-codex)
 
 ## Install for Claude Code
 
@@ -74,12 +79,88 @@ irm https://plannotator.ai/install.ps1 | iex
 
 ```
 /plugin marketplace add backnotprop/plannotator
-/plugin install plannotator@plannotator
-
-# IMPORTANT: Restart Claude Code after plugin install
 ```
 
+Restart Claude Code after plugin install.
+
+<details>
+<summary>Pin a specific version or verify provenance</summary>
+
+```bash
+curl -fsSL https://plannotator.ai/install.sh | bash -s -- --version vX.Y.Z
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://plannotator.ai/install.ps1))) -Version vX.Y.Z
+```
+
+Every released binary ships with a SHA256 sidecar (verified automatically). [SLSA provenance](https://slsa.dev/) verification is supported from v0.17.2 onwards — see the [installation docs](https://plannotator.ai/docs/getting-started/installation/#verifying-your-install) for details.
+
+</details>
+
 See [apps/hook/README.md](apps/hook/README.md) for detailed installation instructions including a `manual hook` approach.
+
+---
+
+## Install for Copilot CLI
+
+**Install the `plannotator` command:**
+
+**macOS / Linux / WSL:**
+
+```bash
+curl -fsSL https://plannotator.ai/install.sh | bash
+```
+
+**Windows PowerShell:**
+
+```powershell
+irm https://plannotator.ai/install.ps1 | iex
+```
+
+**Then in Copilot CLI:**
+
+```
+/plugin marketplace add backnotprop/plannotator
+/plugin install plannotator-copilot@plannotator
+```
+
+Restart Copilot CLI after plugin install. Plan review activates automatically when you use plan mode (`Shift+Tab` to enter plan mode).
+
+See [apps/copilot/README.md](apps/copilot/README.md) for details.
+
+---
+
+## Install for Gemini CLI
+
+**Install the `plannotator` command:**
+
+**macOS / Linux / WSL:**
+
+```bash
+curl -fsSL https://plannotator.ai/install.sh | bash
+```
+
+**Windows PowerShell:**
+
+```powershell
+irm https://plannotator.ai/install.ps1 | iex
+```
+
+The installer auto-detects Gemini CLI (checks for `~/.gemini`) and configures the plan review hook and policy. It also installs `/plannotator-review` and `/plannotator-annotate` slash commands.
+
+**Then in Gemini CLI:**
+
+```
+/plan                              # Enter plan mode — plans open in your browser
+/plannotator-review                # Code review for current changes
+/plannotator-review <pr-url>       # Review a GitHub pull request
+/plannotator-annotate <file.md>    # Annotate a markdown file
+```
+
+Requires Gemini CLI 0.36.0 or later.
+
+See [apps/gemini/README.md](apps/gemini/README.md) for details.
 
 ---
 
@@ -120,6 +201,37 @@ See [apps/pi-extension/README.md](apps/pi-extension/README.md) for full usage de
 
 ---
 
+## Install for Codex
+
+**Install the `plannotator` command:**
+
+**macOS / Linux / WSL:**
+
+```bash
+curl -fsSL https://plannotator.ai/install.sh | bash
+```
+
+**Windows PowerShell:**
+
+```powershell
+irm https://plannotator.ai/install.ps1 | iex
+```
+
+**Then in Codex — feedback flows back into the agent loop automatically:**
+
+```
+!plannotator review           # Code review for current changes
+!plannotator review <pr-url>  # Review a GitHub pull request
+!plannotator annotate file.md # Annotate a markdown file
+!plannotator last             # Annotate the last agent message
+```
+
+Plan mode is not yet supported.
+
+See [apps/codex/README.md](apps/codex/README.md) for details.
+
+---
+
 ## How It Works
 
 When your AI agent finishes planning, Plannotator:
@@ -128,6 +240,8 @@ When your AI agent finishes planning, Plannotator:
 2. Lets you annotate the plan visually (delete, insert, replace, comment)
 3. **Approve** → Agent proceeds with implementation
 4. **Request changes** → Your annotations are sent back as structured feedback
+
+(Similar flow for code review, except you can also comment on specific lines of code diffs)
 
 ---
 

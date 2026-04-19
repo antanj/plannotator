@@ -1,7 +1,7 @@
 /**
  * SidebarTabs — Collapsed tab flags
  *
- * When the sidebar is closed, two small vertical tabs protrude from the left edge.
+ * When the sidebar is closed, small vertical tabs protrude from the left edge.
  * Clicking a tab opens the sidebar in that mode.
  */
 
@@ -12,6 +12,9 @@ interface SidebarTabsProps {
   activeTab: SidebarTab;
   onToggleTab: (tab: SidebarTab) => void;
   hasDiff: boolean;
+  showVersionsTab?: boolean;
+  showFilesTab?: boolean;
+  hasFileAnnotations?: boolean;
   className?: string;
 }
 
@@ -19,6 +22,9 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
   activeTab,
   onToggleTab,
   hasDiff,
+  showVersionsTab,
+  showFilesTab,
+  hasFileAnnotations,
   className,
 }) => {
   return (
@@ -46,30 +52,58 @@ export const SidebarTabs: React.FC<SidebarTabsProps> = ({
         </svg>
       </button>
 
-      {/* Versions tab */}
-      <button
-        onClick={() => onToggleTab("versions")}
-        className="sidebar-tab-flag group relative flex items-center justify-center w-7 h-9 rounded-r-md border border-l-0 border-border/50 bg-card/80 backdrop-blur-sm text-muted-foreground hover:text-foreground hover:bg-card transition-colors"
-        title="Plan Versions"
-      >
-        <svg
-          className="w-3.5 h-3.5"
-          fill="none"
-          viewBox="0 0 24 24"
-          stroke="currentColor"
-          strokeWidth={2}
+      {/* Versions tab — only shown when multiple versions exist */}
+      {showVersionsTab && (
+        <button
+          onClick={() => onToggleTab("versions")}
+          className="sidebar-tab-flag group relative flex items-center justify-center w-7 h-9 rounded-r-md border border-l-0 border-border/50 bg-card/80 backdrop-blur-sm text-muted-foreground hover:text-foreground hover:bg-card transition-colors"
+          title="Plan Versions"
         >
-          <path
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
-          />
-        </svg>
-        {/* Availability indicator dot */}
-        {hasDiff && (
-          <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-primary" />
-        )}
-      </button>
+          <svg
+            className="w-3.5 h-3.5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+            strokeWidth={2}
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
+            />
+          </svg>
+          {/* Availability indicator dot */}
+          {hasDiff && (
+            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-primary" />
+          )}
+        </button>
+      )}
+
+      {/* Files tab */}
+      {showFilesTab && (
+        <button
+          onClick={() => onToggleTab("files")}
+          className="sidebar-tab-flag group relative flex items-center justify-center w-7 h-9 rounded-r-md border border-l-0 border-border/50 bg-card/80 backdrop-blur-sm text-muted-foreground hover:text-foreground hover:bg-card transition-colors"
+          title="File Browser"
+        >
+          <svg
+            className="w-3.5 h-3.5"
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+            strokeWidth={2}
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+            />
+          </svg>
+          {hasFileAnnotations && (
+            <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-primary" />
+          )}
+        </button>
+      )}
     </div>
   );
 };

@@ -1,6 +1,6 @@
 ---
 title: "Installation"
-description: "How to install Plannotator for Claude Code, OpenCode, and other agent hosts."
+description: "How to install Plannotator for Claude Code, OpenCode, Pi, and other agent hosts."
 sidebar:
   order: 1
 section: "Getting Started"
@@ -32,6 +32,27 @@ curl -fsSL https://plannotator.ai/install.cmd -o install.cmd && install.cmd && d
 
 The install script respects `CLAUDE_CONFIG_DIR` if set, placing hooks in your custom config directory instead of `~/.claude`.
 
+<details>
+<summary><strong>Pin a specific version</strong></summary>
+
+```bash
+curl -fsSL https://plannotator.ai/install.sh | bash -s -- --version vX.Y.Z
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://plannotator.ai/install.ps1))) -Version vX.Y.Z
+```
+
+```cmd
+curl -fsSL https://plannotator.ai/install.cmd -o install.cmd && install.cmd --version vX.Y.Z && del install.cmd
+```
+
+Version pinning is fully supported from **v0.17.2 onwards**. v0.17.2 is the first release to ship native ARM64 Windows binaries and SLSA build-provenance attestations. Pinning to a pre-v0.17.2 tag may work for default installs on macOS, Linux, and x64 Windows, but ARM64 Windows hosts will get a 404 and provenance verification will be rejected.
+
+</details>
+
+Every release includes SHA256 checksums (verified automatically) and optional [SLSA build provenance](/docs/reference/verifying-your-install/) attestations.
+
 ## Claude Code
 
 ### Plugin marketplace (recommended)
@@ -57,7 +78,7 @@ If you prefer not to use the plugin system, add this to your `~/.claude/settings
           {
             "type": "command",
             "command": "plannotator",
-            "timeout": 1800
+            "timeout": 345600
           }
         ]
       }
@@ -101,4 +122,29 @@ Coming soon.
 
 ## Codex
 
-Coming soon.
+Plan mode is not yet supported.
+
+Install the binary, then use it directly:
+
+```
+!plannotator review           # Code review for current changes
+!plannotator annotate file.md # Annotate a markdown file
+```
+
+## Pi
+
+Install the Pi extension:
+
+```bash
+pi install npm:@plannotator/pi-extension
+```
+
+Or try it without installing:
+
+```bash
+pi -e npm:@plannotator/pi-extension
+```
+
+Start plan mode with `pi --plan`, or toggle mid-session with `/plannotator` or `Ctrl+Alt+P`. The extension provides file-based plan review, code review (`/plannotator-review`), markdown annotation (`/plannotator-annotate`), bash safety gating during planning, and progress tracking during execution.
+
+See [Plannotator Meets Pi](/blog/plannotator-meets-pi) for the full walkthrough.

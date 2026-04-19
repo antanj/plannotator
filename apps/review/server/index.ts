@@ -11,7 +11,7 @@
  *   bun apps/review/server/index.ts HEAD~5..HEAD  # Commit range
  *
  * Environment variables:
- *   PLANNOTATOR_REMOTE - Set to "1" or "true" for remote mode
+ *   PLANNOTATOR_REMOTE - Set to "1"/"true" for remote, "0"/"false" for local
  *   PLANNOTATOR_PORT   - Fixed port to use (default: random locally, 19432 for remote)
  */
 
@@ -34,11 +34,11 @@ const gitRef = args.filter((arg) => arg !== "--staged").join(" ").trim();
 // Build git diff command
 let diffCommand: string[];
 if (isStaged) {
-  diffCommand = ["git", "diff", "--staged"];
+  diffCommand = ["git", "diff", "--no-ext-diff", "--staged"];
 } else if (gitRef) {
-  diffCommand = ["git", "diff", gitRef];
+  diffCommand = ["git", "diff", "--no-ext-diff", gitRef];
 } else {
-  diffCommand = ["git", "diff"];
+  diffCommand = ["git", "diff", "--no-ext-diff"];
 }
 
 // Execute git diff
@@ -70,7 +70,7 @@ const server = await startReviewServer({
     handleReviewServerReady(url, isRemote, port);
     console.error(`Code review at ${url}`);
     if (isRemote) {
-      console.error(`(Remote mode - manually open the URL above)`);
+      console.error(`(Remote mode detected — if no browser opens automatically, use the URL above)`);
     }
   },
 });
@@ -88,6 +88,7 @@ server.stop();
 console.log(
   JSON.stringify({
     gitRef: displayRef,
+    approved: result.approved,
     feedback: result.feedback,
     annotations: result.annotations,
   }, null, 2)

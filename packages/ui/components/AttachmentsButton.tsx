@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ImageThumbnail, getImageSrc } from './ImageThumbnail';
 import { ImageAnnotator } from './ImageAnnotator';
 import type { ImageAttachment } from '../types';
+import { modKey } from '../utils/platform';
 
 /**
  * Derive a clean, human-readable name from an original filename.
@@ -45,6 +46,9 @@ interface AttachmentsButtonProps {
   onAdd: (image: ImageAttachment) => void;
   onRemove: (path: string) => void;
   variant?: 'toolbar' | 'inline';
+  /** Hide the "Images" label (icon-only). When images.length > 0 the
+   *  numeric badge still shows so the user can see the count. */
+  hideLabel?: boolean;
 }
 
 export const AttachmentsButton: React.FC<AttachmentsButtonProps> = ({
@@ -52,6 +56,7 @@ export const AttachmentsButton: React.FC<AttachmentsButtonProps> = ({
   onAdd,
   onRemove,
   variant = 'toolbar',
+  hideLabel = false,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [manualPath, setManualPath] = useState('');
@@ -86,6 +91,28 @@ export const AttachmentsButton: React.FC<AttachmentsButtonProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen]);
+
+  // Paste image from clipboard when popover is open (per-annotation attachments).
+  // Uses capture phase + stopPropagation to prevent the global paste handler in
+  // App.tsx from also processing the same event.
+  useEffect(() => {
+    if (!isOpen || annotatorImage) return;
+    const handlePaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of items) {
+        if (item.type.startsWith('image/')) {
+          e.preventDefault();
+          e.stopPropagation();
+          const file = item.getAsFile();
+          if (file) handleFileSelect(file);
+          return;
+        }
+      }
+    };
+    document.addEventListener('paste', handlePaste, true);
+    return () => document.removeEventListener('paste', handlePaste, true);
+  }, [isOpen, annotatorImage]);
 
   const handleFileSelect = (file: File) => {
     // Derive name before opening annotator so user sees it immediately
@@ -187,6 +214,8 @@ export const AttachmentsButton: React.FC<AttachmentsButtonProps> = ({
         ref={buttonRef}
         type="button"
         onClick={() => setIsOpen(!isOpen)}
+        aria-label="Attachments"
+        title="Attachments"
         className="group relative flex items-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors"
       >
         {/* Show stacked thumbnails if we have images */}
@@ -231,9 +260,11 @@ export const AttachmentsButton: React.FC<AttachmentsButtonProps> = ({
             <path strokeLinecap="round" strokeLinejoin="round" d="M2.25 15.75l5.159-5.159a2.25 2.25 0 013.182 0l5.159 5.159m-1.5-1.5l1.409-1.409a2.25 2.25 0 013.182 0l2.909 2.909m-18 3.75h16.5a1.5 1.5 0 001.5-1.5V6a1.5 1.5 0 00-1.5-1.5H3.75A1.5 1.5 0 002.25 6v12a1.5 1.5 0 001.5 1.5zm10.5-11.25h.008v.008h-.008V8.25zm.375 0a.375.375 0 11-.75 0 .375.375 0 01.75 0z" />
           </svg>
         )}
-        <span className={variant === 'inline' ? 'sr-only' : ''}>
-          {images.length > 0 ? `${images.length}` : 'Images'}
-        </span>
+        {(!hideLabel || images.length > 0) && (
+          <span className={variant === 'inline' ? 'sr-only' : ''}>
+            {images.length > 0 ? `${images.length}` : 'Images'}
+          </span>
+        )}
       </button>
 
       {/* Popover */}
@@ -242,12 +273,14 @@ export const AttachmentsButton: React.FC<AttachmentsButtonProps> = ({
           {/* Backdrop */}
           <div
             className="fixed inset-0 z-[90]"
+            data-popover-layer
             onClick={() => setIsOpen(false)}
           />
 
           {/* Popover content */}
           <div
             className="fixed z-[100] w-72 bg-card border border-border rounded-xl shadow-2xl p-3"
+            data-popover-layer
             style={{ top: position.top, left: position.left }}
             onClick={e => e.stopPropagation()}
           >
@@ -293,6 +326,9 @@ export const AttachmentsButton: React.FC<AttachmentsButtonProps> = ({
                     <span className="text-xs text-muted-foreground">
                       Drop image or click to browse
                     </span>
+                    <span className="text-[10px] text-muted-foreground/70">
+                      {modKey}+V to paste from clipboard
+                    </span>
                   </>
                 )}
               </div>
@@ -310,7 +346,7 @@ export const AttachmentsButton: React.FC<AttachmentsButtonProps> = ({
                   type="text"
                   value={manualPath}
                   onChange={(e) => setManualPath(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && handleManualAdd()}
+                  onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && handleManualAdd()}
                   placeholder="Paste path or URL..."
                   className="flex-1 px-2 py-1.5 text-xs bg-background border border-border rounded-md focus:outline-none focus:ring-1 focus:ring-primary"
                 />

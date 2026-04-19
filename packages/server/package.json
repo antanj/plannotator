@@ -1,6 +1,6 @@
 {
   "name": "@plannotator/server",
-  "version": "0.9.2",
+  "version": "0.17.10",
   "private": true,
   "description": "Shared server implementation for Plannotator plugins",
   "main": "index.ts",
@@ -13,11 +13,21 @@
     "./browser": "./browser.ts",
     "./storage": "./storage.ts",
     "./git": "./git.ts",
-    "./repo": "./repo.ts"
+    "./p4": "./p4.ts",
+    "./vcs": "./vcs.ts",
+    "./repo": "./repo.ts",
+    "./share-url": "./share-url.ts",
+    "./sessions": "./sessions.ts",
+    "./project": "./project.ts",
+    "./pr": "./pr.ts"
   },
   "files": [
     "*.ts"
   ],
+  "dependencies": {
+    "@plannotator/shared": "workspace:*",
+    "@plannotator/ai": "workspace:*"
+  },
   "peerDependencies": {
     "bun": ">=1.0.0"
   }

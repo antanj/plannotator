@@ -9,12 +9,23 @@
 import React, { useState, useEffect } from 'react';
 import { getObsidianSettings, getEffectiveVaultPath } from '../utils/obsidian';
 import { getBearSettings } from '../utils/bear';
+import { getOctarineSettings } from '../utils/octarine';
+import { wrapFeedbackForAgent } from '../utils/parser';
+import { OverlayScrollArea } from './OverlayScrollArea';
 
 interface ExportModalProps {
   isOpen: boolean;
   onClose: () => void;
   shareUrl: string;
   shareUrlSize: string;
+  /** Short share URL from the paste service (empty string when unavailable) */
+  shortShareUrl?: string;
+  /** Whether the short URL is currently being generated */
+  isGeneratingShortUrl?: boolean;
+  /** Error from the last short URL generation attempt (empty string = no error) */
+  shortUrlError?: string;
+  /** Generate a short URL on demand (user clicks "Create short link") */
+  onGenerateShortUrl?: () => void;
   annotationsOutput: string;
   annotationCount: number;
   taterSprite?: React.ReactNode;
@@ -26,7 +37,7 @@ interface ExportModalProps {
 
 type Tab = 'share' | 'annotations' | 'notes';
 
-type SaveTarget = 'obsidian' | 'bear';
+type SaveTarget = 'obsidian' | 'bear' | 'octarine';
 type SaveStatus = 'idle' | 'saving' | 'success' | 'error';
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -34,6 +45,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onClose,
   shareUrl,
   shareUrlSize,
+  shortShareUrl = '',
+  isGeneratingShortUrl = false,
+  shortUrlError = '',
+  onGenerateShortUrl,
   annotationsOutput,
   annotationCount,
   taterSprite,
@@ -44,8 +59,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 }) => {
   const defaultTab = initialTab || (sharingEnabled ? 'share' : 'annotations');
   const [activeTab, setActiveTab] = useState<Tab>(defaultTab);
-  const [copied, setCopied] = useState(false);
-  const [saveStatus, setSaveStatus] = useState<Record<SaveTarget, SaveStatus>>({ obsidian: 'idle', bear: 'idle' });
+  const [copied, setCopied] = useState<'short' | 'full' | 'annotations' | false>(false);
+  const [saveStatus, setSaveStatus] = useState<Record<SaveTarget, SaveStatus>>({ obsidian: 'idle', bear: 'idle', octarine: 'idle' });
   const [saveErrors, setSaveErrors] = useState<Record<string, string>>({});
 
   // Reset tab when modal opens
@@ -58,7 +73,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   // Reset save status when modal opens
   useEffect(() => {
     if (isOpen) {
-      setSaveStatus({ obsidian: 'idle', bear: 'idle' });
+      setSaveStatus({ obsidian: 'idle', bear: 'idle', octarine: 'idle' });
       setSaveErrors({});
     }
   }, [isOpen]);
@@ -68,14 +83,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const showNotesTab = isApiMode && !!markdown;
   const obsidianSettings = getObsidianSettings();
   const bearSettings = getBearSettings();
+  const octarineSettings = getOctarineSettings();
   const effectiveVaultPath = getEffectiveVaultPath(obsidianSettings);
   const isObsidianReady = obsidianSettings.enabled && effectiveVaultPath.trim().length > 0;
   const isBearReady = bearSettings.enabled;
+  const isOctarineReady = octarineSettings.enabled && octarineSettings.workspace.trim().length > 0;
 
-  const handleCopyUrl = async () => {
+  const handleCopy = async (text: string, which: 'short' | 'full' | 'annotations') => {
     try {
-      await navigator.clipboard.writeText(shareUrl);
-      setCopied(true);
+      await navigator.clipboard.writeText(text);
+      setCopied(which);
       setTimeout(() => setCopied(false), 2000);
     } catch (e) {
       console.error('Failed to copy:', e);
@@ -83,14 +100,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   };
 
   const handleCopyAnnotations = async () => {
-    try {
-      await navigator.clipboard.writeText(annotationsOutput);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch (e) {
-      console.error('Failed to copy:', e);
-    }
+    await handleCopy(wrapFeedbackForAgent(annotationsOutput), 'annotations');
   };
+
+  // Whether the hash URL is large enough to warrant a short URL option
+  const urlIsLarge = shareUrl.length > 2048;
 
   const handleDownloadAnnotations = () => {
     const blob = new Blob([annotationsOutput], { type: 'text/plain' });
@@ -108,17 +122,26 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setSaveStatus(prev => ({ ...prev, [target]: 'saving' }));
     setSaveErrors(prev => { const next = { ...prev }; delete next[target]; return next; });
 
-    const body: { obsidian?: object; bear?: object } = {};
+    const body: { obsidian?: object; bear?: object; octarine?: object } = {};
 
     if (target === 'obsidian') {
       body.obsidian = {
         vaultPath: effectiveVaultPath,
         folder: obsidianSettings.folder || 'plannotator',
         plan: markdown,
+        ...(obsidianSettings.filenameFormat && { filenameFormat: obsidianSettings.filenameFormat }),
+        ...(obsidianSettings.filenameSeparator && obsidianSettings.filenameSeparator !== 'space' && { filenameSeparator: obsidianSettings.filenameSeparator }),
       };
     }
     if (target === 'bear') {
       body.bear = { plan: markdown };
+    }
+    if (target === 'octarine') {
+      body.octarine = {
+        plan: markdown,
+        workspace: octarineSettings.workspace,
+        folder: octarineSettings.folder || 'plannotator',
+      };
     }
 
     try {
@@ -146,8 +169,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     const targets: SaveTarget[] = [];
     if (isObsidianReady) targets.push('obsidian');
     if (isBearReady) targets.push('bear');
+    if (isOctarineReady) targets.push('octarine');
     await Promise.all(targets.map(t => handleSaveToNotes(t)));
   };
+
+  const readyCount = [isObsidianReady, isBearReady, isOctarineReady].filter(Boolean).length;
 
   // Determine which tabs to show
   const showTabs = sharingEnabled || showNotesTab;
@@ -181,7 +207,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-auto p-4">
+        <OverlayScrollArea className="flex-1 min-h-0">
+        <div className="p-4">
           {/* Tabs */}
           {showTabs && (
             <div className="flex gap-1 bg-muted rounded-lg p-1 mb-4">
@@ -225,22 +252,85 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           {/* Tab content */}
           {activeTab === 'share' && sharingEnabled ? (
             <div className="space-y-4">
+              {/* Short URL — primary copy target when available */}
+              {shortShareUrl ? (
+                <div>
+                  <label className="block text-xs font-medium text-muted-foreground mb-2">
+                    Share Link
+                  </label>
+                  <div className="relative group">
+                    <input
+                      readOnly
+                      value={shortShareUrl}
+                      className="w-full bg-muted rounded-lg p-3 pr-20 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-accent/50"
+                      onClick={e => (e.target as HTMLInputElement).select()}
+                    />
+                    <button
+                      onClick={() => handleCopy(shortShareUrl, 'short')}
+                      className="absolute top-1.5 right-2 px-2 py-1 rounded text-xs font-medium bg-background/80 hover:bg-background border border-border/50 transition-colors flex items-center gap-1"
+                    >
+                      {copied === 'short' ? (
+                        <>
+                          <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                          </svg>
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+                          </svg>
+                          Copy
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    Encrypted short link. Your plan is end-to-end encrypted before it leaves your browser — not even the server can read it.
+                  </p>
+                </div>
+              ) : isGeneratingShortUrl ? (
+                <div className="flex items-center gap-2 text-xs text-muted-foreground p-3 bg-muted rounded-lg">
+                  <svg className="w-3 h-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+                    <path d="M12 2v4m0 12v4m-7.07-3.93l2.83-2.83m8.48-8.48l2.83-2.83M2 12h4m12 0h4m-3.93 7.07l-2.83-2.83M7.76 7.76L4.93 4.93" />
+                  </svg>
+                  Generating short link...
+                </div>
+              ) : urlIsLarge && onGenerateShortUrl ? (
+                <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-lg">
+                  <p className="text-xs text-amber-600 dark:text-amber-400 mb-2">
+                    This URL may be too long for some messaging apps.
+                  </p>
+                  <button
+                    onClick={onGenerateShortUrl}
+                    className="px-3 py-1.5 rounded-md text-xs font-medium bg-primary text-primary-foreground hover:opacity-90 transition-opacity"
+                  >
+                    Create short link
+                  </button>
+                  {shortUrlError && (
+                    <p className="text-[10px] text-amber-500 mt-1">({shortUrlError})</p>
+                  )}
+                </div>
+              ) : null}
+
+              {/* Full hash URL — always available */}
               <div>
                 <label className="block text-xs font-medium text-muted-foreground mb-2">
-                  Shareable URL
+                  {shortShareUrl ? 'Full URL (backup)' : 'Shareable URL'}
                 </label>
                 <div className="relative group">
                   <textarea
                     readOnly
                     value={shareUrl}
-                    className="w-full h-32 bg-muted rounded-lg p-3 pr-20 text-xs font-mono resize-none focus:outline-none focus:ring-2 focus:ring-accent/50"
+                    className="w-full h-24 bg-muted rounded-lg p-3 pr-20 text-xs font-mono resize-none focus:outline-none focus:ring-2 focus:ring-accent/50"
                     onClick={e => (e.target as HTMLTextAreaElement).select()}
                   />
                   <button
-                    onClick={handleCopyUrl}
+                    onClick={() => handleCopy(shareUrl, 'full')}
                     className="absolute top-2 right-2 px-2 py-1 rounded text-xs font-medium bg-background/80 hover:bg-background border border-border/50 transition-colors flex items-center gap-1"
                   >
-                    {copied ? (
+                    {copied === 'full' ? (
                       <>
                         <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                           <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
@@ -260,10 +350,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     {shareUrlSize}
                   </div>
                 </div>
+                {!shortShareUrl && !isGeneratingShortUrl && !urlIsLarge && (
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    Your plan is encoded entirely in the URL — it never touches a server.
+                  </p>
+                )}
               </div>
 
               <p className="text-xs text-muted-foreground">
-                This URL contains the full plan and all annotations. Anyone with this link can view and add to your annotations.
+                Only someone with this exact link can view your plan. Short links are end-to-end encrypted — the decryption key is in the URL and never sent to the server.
               </p>
             </div>
           ) : activeTab === 'notes' && showNotesTab ? (
@@ -357,12 +452,57 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 )}
               </div>
 
+              {/* Octarine */}
+              <div className="border border-border rounded-lg p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <span className={`w-2 h-2 rounded-full ${isOctarineReady ? 'bg-success' : 'bg-muted-foreground/30'}`} />
+                    <span className="text-sm font-medium">Octarine</span>
+                  </div>
+                  {isOctarineReady ? (
+                    <button
+                      onClick={() => handleSaveToNotes('octarine')}
+                      disabled={saveStatus.octarine === 'saving'}
+                      className={`px-3 py-1 rounded-md text-xs font-medium transition-all ${
+                        saveStatus.octarine === 'success'
+                          ? 'bg-success/15 text-success'
+                          : saveStatus.octarine === 'error'
+                            ? 'bg-destructive/15 text-destructive'
+                            : saveStatus.octarine === 'saving'
+                              ? 'bg-muted text-muted-foreground opacity-50'
+                              : 'bg-primary text-primary-foreground hover:opacity-90'
+                      }`}
+                    >
+                      {saveStatus.octarine === 'saving' ? 'Saving...'
+                        : saveStatus.octarine === 'success' ? 'Saved'
+                        : saveStatus.octarine === 'error' ? 'Failed'
+                        : 'Save'}
+                    </button>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">Not configured</span>
+                  )}
+                </div>
+                {isOctarineReady && (
+                  <div className="text-[10px] text-muted-foreground/70">
+                    {octarineSettings.workspace} / {octarineSettings.folder || 'plannotator'}/
+                  </div>
+                )}
+                {!isOctarineReady && (
+                  <div className="text-[10px] text-muted-foreground/70">
+                    Enable in Settings &gt; Saving &gt; Octarine
+                  </div>
+                )}
+                {saveErrors.octarine && (
+                  <div className="text-[10px] text-destructive">{saveErrors.octarine}</div>
+                )}
+              </div>
+
               {/* Save All button */}
-              {isObsidianReady && isBearReady && (
+              {readyCount >= 2 && (
                 <div className="flex justify-end">
                   <button
                     onClick={handleSaveAll}
-                    disabled={saveStatus.obsidian === 'saving' || saveStatus.bear === 'saving'}
+                    disabled={saveStatus.obsidian === 'saving' || saveStatus.bear === 'saving' || saveStatus.octarine === 'saving'}
                     className="px-3 py-1.5 rounded-md text-xs font-medium bg-primary text-primary-foreground hover:opacity-90 transition-opacity disabled:opacity-50"
                   >
                     Save All
@@ -376,6 +516,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </pre>
           )}
         </div>
+        </OverlayScrollArea>
 
         {/* Footer actions - only show for Annotations tab */}
         {activeTab === 'annotations' && (
@@ -384,7 +525,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               onClick={handleCopyAnnotations}
               className="px-3 py-1.5 rounded-md text-xs font-medium bg-muted hover:bg-muted/80 transition-colors"
             >
-              {copied ? 'Copied!' : 'Copy'}
+              {copied === 'annotations' ? 'Copied!' : 'Copy'}
             </button>
             <button
               onClick={handleDownloadAnnotations}
